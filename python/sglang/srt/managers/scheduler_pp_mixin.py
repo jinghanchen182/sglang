@@ -208,6 +208,12 @@ class SchedulerPPMixin:
                 wave.state = WaveState.PREFETCHING
                 wave.last_progress_tick = mgr._tick
                 prefetching = [wave]
+                logger.info(
+                    "[offline-pp] wave=%d state=%s available_slots=%d",
+                    wave.wave_id,
+                    wave.state.value,
+                    self.token_to_kv_pool_allocator.available_size(),
+                )
 
         for wave in prefetching:
             free_slots = self.token_to_kv_pool_allocator.available_size()

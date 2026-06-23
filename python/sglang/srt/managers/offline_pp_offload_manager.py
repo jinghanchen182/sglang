@@ -27,8 +27,9 @@ machinery.
 
 import enum
 import logging
+import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional, Set
 
 import torch
 
@@ -83,8 +84,12 @@ class _ReqStateEntry:
     # (== prompt length at prefill completion). Distinct from token_len, which
     # is the prompt+gen demand used only for the admission budget.
     committed_len: int = 0
-    # Host (CPU) copy of this request's state, as returned by pool.get_cpu_copy.
-    cpu_state: object = None
+    # Host state keyed by global model layer id.
+    cpu_state: Dict[int, object] = field(default_factory=dict)
+    # Stable device mappings captured before prefill starts. They remain valid
+    # until the wave completion event is synchronized and GPU state is freed.
+    offload_kv_indices: object = None
+    offload_mamba_indices: object = None
     # Device KV slot indices allocated during prefetch (for exact rollback free).
     # With paged allocators this can be longer than committed_len because the
     # allocator works in whole pages. Only the first committed_len entries are
@@ -105,13 +110,20 @@ class WaveStateHandle:
     # admission budget check.
     d_wave_slots: int = 0
 
-    # Offload bookkeeping (layer-wise): number of layers offloaded so far.
+    # Offload bookkeeping (layer-wise).
     offload_done_layers: int = 0
+    offload_submitted_layers: Set[int] = field(default_factory=set)
+    offload_event: object = None
+    offload_copies_complete: bool = False
+    offload_start_time: float = 0.0
+    first_layer_submit_time: float = 0.0
+    last_layer_submit_time: float = 0.0
     offload_ready: bool = False
 
     # Prefetch (drip) bookkeeping: number of requests brought back so far.
     prefetch_done_units: int = 0
     prefetch_ready: bool = False
+    prefetch_event: object = None
 
     # Deadlock-avoidance bookkeeping.
     last_progress_tick: int = 0
@@ -149,6 +161,14 @@ class OfflinePPStateOffloadManager:
         self.device_module = device_module
 
         self.layer_num = self._infer_layer_num()
+        self.offload_layer_ids = self._infer_offload_layer_ids()
+        if not hasattr(self.kv_cache, "get_cpu_copy_for_layer") or not hasattr(
+            self.kv_cache, "load_cpu_copy_for_layer"
+        ):
+            raise ValueError(
+                "--enable-offline-pp-offload requires a cache pool with "
+                "layer-wise copy support."
+            )
 
         # Wave registry.
         self._next_wave_id = 0
@@ -202,6 +222,13 @@ class OfflinePPStateOffloadManager:
         )
         return 0
 
+    def _infer_offload_layer_ids(self) -> Set[int]:
+        layer_ids = getattr(self.kv_cache, "offload_layer_ids", None)
+        if layer_ids is not None:
+            return set(layer_ids)
+        start_layer = getattr(self.kv_cache, "start_layer", 0) or 0
+        return set(range(start_layer, start_layer + self.layer_num))
+
     def tick(self) -> None:
         """Advance the logical scheduler clock (called once per scheduler loop)."""
         self._tick += 1
@@ -224,7 +251,41 @@ class OfflinePPStateOffloadManager:
                 committed_len=self._req_committed_len(r),
             )
         self.waves[wave_id] = handle
+        logger.info(
+            "[offline-pp] wave=%d created state=%s reqs=%d "
+            "committed_slots=%d decode_demand_slots=%d active_waves=%d",
+            wave_id,
+            handle.state.value,
+            len(handle.reqs),
+            sum(entry.committed_len for entry in handle.entries.values()),
+            handle.d_wave_slots,
+            len(self.waves),
+        )
         return handle
+
+    def begin_prefill_wave(self, reqs: List["Req"]) -> WaveStateHandle:
+        """Create a provisional wave and capture its stable device mappings."""
+        wave = self.new_wave(reqs)
+        wave.offload_start_time = time.perf_counter()
+        for req in wave.reqs:
+            entry = wave.entries[req.rid]
+            entry.offload_kv_indices = self._req_device_indices(
+                req, entry.committed_len
+            ).clone()
+            mamba_indices = self._req_mamba_indices(req)
+            entry.offload_mamba_indices = (
+                mamba_indices.clone() if mamba_indices is not None else None
+            )
+        logger.info(
+            "[offline-pp] wave=%d offload_start reqs=%d committed_slots=%d "
+            "hybrid=%s layers=%d",
+            wave.wave_id,
+            len(wave.reqs),
+            sum(entry.committed_len for entry in wave.entries.values()),
+            self.is_hybrid,
+            len(self.offload_layer_ids),
+        )
+        return wave
 
     def _req_slot_demand(self, req: "Req") -> int:
         """Estimate decode-time device KV slot demand (in tokens) for a req."""
@@ -278,28 +339,113 @@ class OfflinePPStateOffloadManager:
         """
         if layer_mask is not None and layer_id not in layer_mask:
             return
-        # The pool-level get_cpu_copy operates on whole requests rather than a
-        # single layer slice, so we snapshot per-request state once the final
-        # layer is reached. Earlier layers only advance the progress counter so
-        # that prefill tail latency is hidden behind ongoing layer compute.
-        wave.offload_done_layers = max(wave.offload_done_layers, layer_id + 1)
+        if wave.state != WaveState.PREFILLING:
+            raise RuntimeError(
+                f"Layer offload for wave={wave.wave_id} in state={wave.state.value}"
+            )
+        if layer_id not in self.offload_layer_ids:
+            raise ValueError(
+                f"Unknown offline-PP {layer_id=}; "
+                f"expected={sorted(self.offload_layer_ids)}"
+            )
+        if layer_id in wave.offload_submitted_layers:
+            raise RuntimeError(
+                "Duplicate offline-PP layer submission "
+                f"wave={wave.wave_id}, {layer_id=}"
+            )
 
-    def finalize_offload(
-        self, wave: WaveStateHandle, layer_mask: Optional[set] = None
-    ) -> None:
-        """Snapshot the wave's full state to host on the offload stream."""
+        # The hook runs on the compute stream immediately after a decoder layer.
+        # This dependency lets the D2H stream consume that layer's state while
+        # later layers continue computing.
+        self.offload_stream.wait_stream(self.device_module.current_stream())
         with self.device_module.stream(self.offload_stream):
             for req in wave.reqs:
                 entry = wave.entries[req.rid]
-                kv_indices = self._req_device_indices(req, entry.committed_len)
-                mamba_indices = self._req_mamba_indices(req)
-                if mamba_indices is not None:
-                    cpu_state = self.kv_cache.get_cpu_copy(kv_indices, mamba_indices)
-                else:
-                    cpu_state = self.kv_cache.get_cpu_copy(kv_indices)
-                entry.cpu_state = self.codec.encode_on_offload(cpu_state)
-        self.offload_stream.synchronize()
+                cpu_state = self.kv_cache.get_cpu_copy_for_layer(
+                    layer_id,
+                    entry.offload_kv_indices,
+                    entry.offload_mamba_indices,
+                )
+                entry.cpu_state[layer_id] = self.codec.encode_on_offload(
+                    cpu_state
+                )
+
+            now = time.perf_counter()
+            if not wave.offload_submitted_layers:
+                wave.first_layer_submit_time = now
+            wave.last_layer_submit_time = now
+            wave.offload_submitted_layers.add(layer_id)
+            wave.offload_done_layers = len(wave.offload_submitted_layers)
+            if wave.offload_submitted_layers == self.offload_layer_ids:
+                wave.offload_event = self.device_module.Event()
+                wave.offload_event.record(self.offload_stream)
+
+        logger.debug(
+            "[offline-pp] wave=%d layer_copy_submitted layer=%d progress=%d/%d",
+            wave.wave_id,
+            layer_id,
+            wave.offload_done_layers,
+            len(self.offload_layer_ids),
+        )
+
+    def offload_wave_layer_by_id(self, wave_id: int, layer_id: int) -> None:
+        wave = self.waves.get(wave_id)
+        if wave is None:
+            raise RuntimeError(f"Unknown offline-PP wave={wave_id}")
+        self.offload_wave_layer(wave, layer_id)
+
+    def wait_for_offload_copies(self, wave_id: int) -> None:
+        """Wave-tail correctness boundary, called before result processing."""
+        wave = self.waves.get(wave_id)
+        if wave is None:
+            raise RuntimeError(f"Unknown offline-PP wave={wave_id}")
+        missing = self.offload_layer_ids - wave.offload_submitted_layers
+        if missing:
+            raise RuntimeError(
+                f"Incomplete offline-PP wave={wave_id}; "
+                f"missing layers={sorted(missing)}"
+            )
+        if wave.offload_event is None:
+            raise RuntimeError(f"Offline-PP wave={wave_id} has no completion event")
+        wait_start = time.perf_counter()
+        wave.offload_event.synchronize()
+        wave.offload_copies_complete = True
+        logger.info(
+            "[offline-pp] wave=%d offload_done elapsed_ms=%.3f "
+            "submit_span_ms=%.3f tail_wait_ms=%.3f",
+            wave.wave_id,
+            (time.perf_counter() - wave.offload_start_time) * 1000,
+            (wave.last_layer_submit_time - wave.first_layer_submit_time) * 1000,
+            (time.perf_counter() - wait_start) * 1000,
+        )
+
+    def complete_prefilled_wave(
+        self, wave_id: int, surviving_reqs: List["Req"]
+    ) -> Optional[WaveStateHandle]:
+        """Prune completed requests and release surviving GPU state."""
+        wave = self.waves.get(wave_id)
+        if wave is None:
+            raise RuntimeError(f"Unknown offline-PP wave={wave_id}")
+        if not wave.offload_copies_complete:
+            raise RuntimeError(
+                f"Offline-PP wave={wave_id} completed before D2H event"
+            )
+        surviving_rids = {req.rid for req in surviving_reqs}
+        wave.reqs = [req for req in wave.reqs if req.rid in surviving_rids]
+        wave.entries = {
+            rid: entry
+            for rid, entry in wave.entries.items()
+            if rid in surviving_rids
+        }
+        wave.d_wave_slots = sum(
+            entry.token_len for entry in wave.entries.values()
+        )
+        if not wave.reqs:
+            self.retire_wave(wave)
+            return None
         wave.offload_ready = True
+        self.mark_wave_offloaded(wave)
+        return wave
 
     def mark_wave_offloaded(self, wave: WaveStateHandle) -> None:
         """Free the wave's device slots and move it to the OFFLOADED queue.
@@ -308,14 +454,22 @@ class OfflinePPStateOffloadManager:
         """
         assert wave.offload_ready, "mark_wave_offloaded before offload completed"
         for req in wave.reqs:
-            self._free_req_device_slots(req, wave.entries[req.rid].committed_len)
+            entry = wave.entries[req.rid]
+            self._free_req_device_slots(req, entry)
         wave.state = WaveState.OFFLOADED
         wave.last_progress_tick = self._tick
         self.offloaded_queue.append(wave.wave_id)
+        logger.info(
+            "[offline-pp] wave=%d state=%s gpu_state_released=true "
+            "offloaded_queue=%d available_slots=%d",
+            wave.wave_id,
+            wave.state.value,
+            len(self.offloaded_queue),
+            self.token_to_kv_pool_allocator.available_size(),
+        )
 
-    def _free_req_device_slots(self, req: "Req", length: int) -> None:
-        kv_indices = self._req_device_indices(req, length)
-        self.token_to_kv_pool_allocator.free(kv_indices)
+    def _free_req_device_slots(self, req: "Req", entry: _ReqStateEntry) -> None:
+        self.token_to_kv_pool_allocator.free(entry.offload_kv_indices)
         if self.is_hybrid and hasattr(self.req_to_token_pool, "free_mamba_cache"):
             # Free the mamba slot; it will be re-allocated on prefetch.
             self.req_to_token_pool.free_mamba_cache(req)
@@ -335,6 +489,12 @@ class OfflinePPStateOffloadManager:
         total = self.token_to_kv_pool_allocator.size
         budget = int(total * ADMISSION_ALPHA / RESIDENT_WAVES)
         if wave.d_wave_slots <= budget:
+            logger.info(
+                "[offline-pp] wave=%d admitted demand_slots=%d budget_slots=%d",
+                wave.wave_id,
+                wave.d_wave_slots,
+                budget,
+            )
             return True
 
         # Split: keep as many leading reqs as fit, re-queue the rest.
@@ -360,6 +520,15 @@ class OfflinePPStateOffloadManager:
         wave.d_wave_slots = acc
         if remainder:
             self._requeue_remainder(remainder, original_entries)
+        logger.info(
+            "[offline-pp] wave=%d split admitted_reqs=%d remainder_reqs=%d "
+            "demand_slots=%d budget_slots=%d",
+            wave.wave_id,
+            len(kept),
+            len(remainder),
+            wave.d_wave_slots,
+            budget,
+        )
         return True
 
     def _requeue_remainder(
@@ -403,7 +572,7 @@ class OfflinePPStateOffloadManager:
                     # Not enough budget yet for this request; drip continues
                     # next tick as more slots are freed by the DECODING wave.
                     break
-                if entry.cpu_state is None:
+                if not entry.cpu_state:
                     raise RuntimeError(
                         "Offline-PP prefetch missing host state for "
                         f"wave={wave.wave_id}, req={req.rid}."
@@ -429,14 +598,17 @@ class OfflinePPStateOffloadManager:
                     self.req_to_token_pool.write(
                         (req.req_pool_idx, slice(0, committed)), restore_indices
                     )
-                    cpu_state = self.codec.decode_on_prefetch(entry.cpu_state)
                     mamba_indices = self._req_mamba_indices(req)
-                    if mamba_indices is not None:
-                        self.kv_cache.load_cpu_copy(
-                            cpu_state, restore_indices, mamba_indices
+                    for layer_id in sorted(entry.cpu_state):
+                        cpu_state = self.codec.decode_on_prefetch(
+                            entry.cpu_state[layer_id]
                         )
-                    else:
-                        self.kv_cache.load_cpu_copy(cpu_state, restore_indices)
+                        self.kv_cache.load_cpu_copy_for_layer(
+                            layer_id,
+                            cpu_state,
+                            restore_indices,
+                            mamba_indices,
+                        )
                 except Exception:
                     self._release_prefetched_req(req, entry)
                     raise
@@ -444,15 +616,52 @@ class OfflinePPStateOffloadManager:
                 wave.prefetch_done_units += 1
                 consumed += alloc_len
                 progressed = True
+                logger.debug(
+                    "[offline-pp] wave=%d prefetch_req rid=%s committed=%d "
+                    "allocated=%d progress=%d/%d",
+                    wave.wave_id,
+                    req.rid,
+                    committed,
+                    alloc_len,
+                    wave.prefetch_done_units,
+                    len(wave.entries),
+                )
         if progressed:
             wave.last_progress_tick = self._tick
+            logger.info(
+                "[offline-pp] wave=%d prefetch_progress consumed_slots=%d "
+                "requests=%d/%d available_slots_after=%d",
+                wave.wave_id,
+                consumed,
+                wave.prefetch_done_units,
+                len(wave.entries),
+                self.token_to_kv_pool_allocator.available_size(),
+            )
+        if (
+            all(e.prefetched for e in wave.entries.values())
+            and wave.prefetch_event is None
+        ):
+            with self.device_module.stream(self.prefetch_stream):
+                wave.prefetch_event = self.device_module.Event()
+                wave.prefetch_event.record(self.prefetch_stream)
         return consumed
 
     def is_wave_decode_ready(self, wave: WaveStateHandle) -> bool:
-        ready = all(e.prefetched for e in wave.entries.values())
+        was_ready = wave.prefetch_ready
+        ready = (
+            all(e.prefetched for e in wave.entries.values())
+            and wave.prefetch_event is not None
+        )
         wave.prefetch_ready = ready
         if ready:
             wave.state = WaveState.DECODE_READY
+            if not was_ready:
+                logger.info(
+                    "[offline-pp] wave=%d state=%s requests=%d",
+                    wave.wave_id,
+                    wave.state.value,
+                    len(wave.reqs),
+                )
         return ready
 
     def _release_prefetched_req(self, req: "Req", entry: _ReqStateEntry) -> None:
@@ -498,6 +707,7 @@ class OfflinePPStateOffloadManager:
                 req.mamba_pool_idx = None
         wave.prefetch_done_units = 0
         wave.prefetch_ready = False
+        wave.prefetch_event = None
         wave.retry_count += 1
         wave.last_progress_tick = self._tick
         wave.state = WaveState.OFFLOADED
@@ -508,7 +718,7 @@ class OfflinePPStateOffloadManager:
         if wave.retry_count >= RESIDENT_WAVES:
             wave.exclusive_mode = True
         logger.warning(
-            "Offline-PP prefetch wave %d stalled, rolled back "
+            "[offline-pp] wave=%d prefetch_stalled rolled_back=true "
             "(retry=%d, exclusive=%s).",
             wave.wave_id,
             wave.retry_count,
@@ -528,6 +738,11 @@ class OfflinePPStateOffloadManager:
         self.offloaded_queue = [
             wid for wid in self.offloaded_queue if wid != wave.wave_id
         ]
+        logger.info(
+            "[offline-pp] wave=%d retired active_waves=%d",
+            wave.wave_id,
+            len(self.waves),
+        )
 
     def retire_wave_by_id(self, wave_id: int) -> None:
         wave = self.waves.get(wave_id)
@@ -540,22 +755,16 @@ class OfflinePPStateOffloadManager:
     # ------------------------------------------------------------------ #
     # High-level hooks used by batch formation
     # ------------------------------------------------------------------ #
-    def offload_prefilled_wave(self, reqs: List["Req"]) -> WaveStateHandle:
-        """Register a just-prefilled batch as a wave, snapshot its state to
-        host, and free its device slots. Returns the OFFLOADED wave handle.
-
-        v1 performs the host snapshot synchronously here (finalize_offload);
-        layer-wise overlap is a future refinement (offload_wave_layer hook).
-        """
-        wave = self.new_wave(reqs)
-        self.finalize_offload(wave)
-        self.mark_wave_offloaded(wave)
-        return wave
-
     def take_decode_ready_wave(self) -> Optional[WaveStateHandle]:
         """Return a DECODE_READY wave and transition it to DECODING, or None."""
         for wave in self.waves.values():
             if wave.state == WaveState.DECODE_READY:
                 wave.state = WaveState.DECODING
+                logger.info(
+                    "[offline-pp] wave=%d state=%s requests=%d",
+                    wave.wave_id,
+                    wave.state.value,
+                    len(wave.reqs),
+                )
                 return wave
         return None

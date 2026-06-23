@@ -1599,6 +1599,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     decoding_reqs: List[Req] = None
     # Offline PP offload bookkeeping: the active wave represented by this batch.
     offline_pp_wave_id: Optional[int] = None
+    offline_pp_layer_done_hook: Any = None
+    offline_pp_offload_finalize_hook: Any = None
+    offline_pp_prefetch_event: Any = None
 
     # For split prefill
     split_index: int = 0
@@ -2766,6 +2769,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             fpm_start_time=self.fpm_start_time,
             forward_iter=self.forward_iter,
             offline_pp_wave_id=self.offline_pp_wave_id,
+            offline_pp_layer_done_hook=self.offline_pp_layer_done_hook,
+            offline_pp_offload_finalize_hook=self.offline_pp_offload_finalize_hook,
+            offline_pp_prefetch_event=self.offline_pp_prefetch_event,
         )
 
     def maybe_evict_swa(self):

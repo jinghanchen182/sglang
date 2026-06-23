@@ -31,6 +31,7 @@ class _FakeBatch:
         self.reqs = reqs
         self.forward_mode = ForwardMode.EXTEND
         self.filtered_to_empty = False
+        self.offline_pp_wave_id = 4
 
     def is_empty(self):
         return len(self.reqs) == 0
@@ -50,10 +51,10 @@ class _EmptyBatch:
 
 class _FakeOfflinePPManager:
     def __init__(self):
-        self.offloaded = []
+        self.completed = []
 
-    def offload_prefilled_wave(self, reqs):
-        self.offloaded.append(list(reqs))
+    def complete_prefilled_wave(self, wave_id, reqs):
+        self.completed.append((wave_id, list(reqs)))
 
     def take_decode_ready_wave(self):
         return None
@@ -83,7 +84,7 @@ class _FakeDecodeBatch:
         self.seq_lens_sum = None
 
 
-def test_prefill_batch_offload_is_consumed_only_once():
+def test_prefill_batch_layer_offload_is_completed_only_once():
     req = _FakeReq()
     batch = _FakeBatch([req])
     mgr = _FakeOfflinePPManager()
@@ -97,7 +98,7 @@ def test_prefill_batch_offload_is_consumed_only_once():
     assert Scheduler._get_next_batch_offline_pp(sched) is None
     assert Scheduler._get_next_batch_offline_pp(sched) is None
 
-    assert mgr.offloaded == [[req]]
+    assert mgr.completed == [(4, [req])]
     assert batch.filtered_to_empty is True
     assert batch.is_empty()
 
@@ -108,6 +109,7 @@ def test_decode_ready_wave_batch_stashes_last_token_and_prepares_decode(monkeypa
         wave_id=7,
         reqs=[req],
         entries={req.rid: SimpleNamespace(committed_len=3)},
+        prefetch_event=object(),
     )
     future_map = _FakeFutureMap()
     sched = SimpleNamespace(
@@ -138,6 +140,7 @@ def test_decode_ready_wave_batch_stashes_last_token_and_prepares_decode(monkeypa
     assert batch.prepare_for_decode_called is True
     assert batch.out_cache_loc is not None
     assert batch.offline_pp_wave_id == 7
+    assert batch.offline_pp_prefetch_event is wave.prefetch_event
     assert batch.multimodal_inputs == [None]
     assert batch.req_pool_indices_cpu.tolist() == [3]
     assert batch.seq_lens_cpu.tolist() == [4]

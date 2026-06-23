@@ -1196,6 +1196,9 @@ class Qwen3_5ForCausalLM(nn.Module):
                     input_deepstack_embeds[:, sep : sep + self.hidden_size]
                 )
 
+            if forward_batch.offline_pp_layer_done_hook is not None:
+                forward_batch.offline_pp_layer_done_hook(layer_idx)
+
         # Return intermediate tensors for pipeline parallelism
         if not self.pp_group.is_last_rank:
             return PPProxyTensors(

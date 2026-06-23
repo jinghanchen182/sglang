@@ -32,7 +32,7 @@ import warnings
 from dataclasses import dataclass
 from enum import IntEnum, auto
 from functools import total_ordering
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 
@@ -351,6 +351,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # For two-batch overlap
     tbo_split_seq_index: Optional[int] = None
 
+    # Offline PP hooks/events. Populated only for layer-wise prefill offload.
+    offline_pp_layer_done_hook: Optional[Callable[[int], None]] = None
+    offline_pp_offload_finalize_hook: Optional[Callable[[], None]] = None
+    offline_pp_prefetch_event: Any = None
+
     # === Borrowed from ScheduleBatch: host metadata (CPU lists / mirrors) ===
     # Optional seq_lens on cpu (CPU mirror of seq_lens)
     seq_lens_cpu: Optional[torch.Tensor] = None
@@ -655,6 +660,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
             tbo_split_seq_index=batch.tbo_split_seq_index,
+            offline_pp_layer_done_hook=batch.offline_pp_layer_done_hook,
+            offline_pp_offload_finalize_hook=batch.offline_pp_offload_finalize_hook,
+            offline_pp_prefetch_event=batch.offline_pp_prefetch_event,
             # Host-side metadata
             top_logprobs_nums=batch.top_logprobs_nums,
             token_ids_logprobs=batch.token_ids_logprobs,

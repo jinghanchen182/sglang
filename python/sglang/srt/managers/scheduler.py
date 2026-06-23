@@ -2446,12 +2446,19 @@ class Scheduler(
             self.last_batch is not None
             and self.last_batch.forward_mode.is_extend()
             and not self.last_batch.is_empty()
+            and self.last_batch.offline_pp_wave_id is not None
         ):
             prefilled_batch = self.last_batch
             prefilled = [r for r in prefilled_batch.reqs if not r.finished()]
             self.last_batch = None
-            if prefilled:
-                mgr.offload_prefilled_wave(prefilled)
+            logger.info(
+                "[offline-pp] prefill_complete wave=%d surviving_requests=%d",
+                prefilled_batch.offline_pp_wave_id,
+                len(prefilled),
+            )
+            mgr.complete_prefilled_wave(
+                prefilled_batch.offline_pp_wave_id, prefilled
+            )
             prefilled_batch.filter_batch(keep_indices=[])
 
         # Step 2: keep prefilling while there is work, to build up waves.
@@ -2474,6 +2481,11 @@ class Scheduler(
         # Step 4: promote a fully-prefetched wave into a decode batch.
         wave = mgr.take_decode_ready_wave()
         if wave is not None:
+            logger.info(
+                "[offline-pp] wave=%d building decode batch requests=%d",
+                wave.wave_id,
+                len(wave.reqs),
+            )
             self.running_batch = self._build_offline_pp_decode_batch(wave)
             return self.running_batch
 
@@ -2534,6 +2546,7 @@ class Scheduler(
             batch, self.model_config.vocab_size
         )
         batch.offline_pp_wave_id = wave.wave_id
+        batch.offline_pp_prefetch_event = wave.prefetch_event
         batch.prepare_for_decode()
         return batch
 
@@ -2931,6 +2944,24 @@ class Scheduler(
             )
         else:
             new_batch.decoding_reqs = None
+
+        if (
+            self.offline_pp_offload_manager is not None
+            and new_batch.contains_last_prefill_chunk
+            and new_batch.decoding_reqs is None
+        ):
+            wave = self.offline_pp_offload_manager.begin_prefill_wave(
+                new_batch.reqs
+            )
+            new_batch.offline_pp_wave_id = wave.wave_id
+            new_batch.offline_pp_layer_done_hook = partial(
+                self.offline_pp_offload_manager.offload_wave_layer_by_id,
+                wave.wave_id,
+            )
+            new_batch.offline_pp_offload_finalize_hook = partial(
+                self.offline_pp_offload_manager.wait_for_offload_copies,
+                wave.wave_id,
+            )
 
         return new_batch
 

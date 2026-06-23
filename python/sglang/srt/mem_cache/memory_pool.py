@@ -369,7 +369,10 @@ class MambaPool:
                     f"ssm_state size: {get_tensor_size_bytes(temporal_state) / GB:.2f}GB "
                 )
             self.mem_usage = self.mamba_cache.mem_usage_bytes() / GB
-            self.num_mamba_layers = num_mamba_layers
+        self.num_mamba_layers = num_mamba_layers
+        self.layer_id_mapping = {
+            layer_id: i for i, layer_id in enumerate(mamba_layer_ids)
+        }
 
     def get_speculative_mamba2_params_all_layers(self) -> SpeculativeState:
         assert isinstance(self.mamba_cache, self.SpeculativeState)
@@ -414,6 +417,24 @@ class MambaPool:
         current_platform.synchronize()
         return conv_cpu, temporal_cpu
 
+    def get_cpu_copy_for_layer(self, layer_id: int, indices: torch.Tensor):
+        """Enqueue a pinned D2H copy for one linear-attention layer.
+
+        The caller owns stream ordering and completion synchronization.
+        """
+        conv_cpu = []
+        for conv in self.mamba_cache.conv:
+            src = conv[layer_id, indices]
+            dst = torch.empty_like(src, device="cpu", pin_memory=True)
+            dst.copy_(src, non_blocking=True)
+            conv_cpu.append(dst)
+        temporal_src = self.mamba_cache.temporal[layer_id, indices]
+        temporal_cpu = torch.empty_like(
+            temporal_src, device="cpu", pin_memory=True
+        )
+        temporal_cpu.copy_(temporal_src, non_blocking=True)
+        return conv_cpu, temporal_cpu
+
     def load_cpu_copy(self, mamba_cache_cpu, indices):
         conv_cpu, temporal_cpu = mamba_cache_cpu
         current_platform.synchronize()
@@ -423,6 +444,19 @@ class MambaPool:
             self.mamba_cache.temporal.device, non_blocking=True
         )
         current_platform.synchronize()
+
+    def load_cpu_copy_for_layer(
+        self, layer_id: int, mamba_cache_cpu, indices: torch.Tensor
+    ) -> None:
+        """Enqueue an H2D restore for one linear-attention layer."""
+        conv_cpu, temporal_cpu = mamba_cache_cpu
+        for i, conv in enumerate(self.mamba_cache.conv):
+            conv[layer_id, indices] = conv_cpu[i].to(
+                conv.device, non_blocking=True
+            )
+        self.mamba_cache.temporal[layer_id, indices] = temporal_cpu.to(
+            self.mamba_cache.temporal.device, non_blocking=True
+        )
 
     def get_contiguous_buf_infos(self):
         """
@@ -1151,6 +1185,23 @@ class MHATokenToKVPool(KVCache):
         current_platform.synchronize()
         return kv_cache_cpu
 
+    def get_cpu_copy_for_layer(
+        self, layer_id: int, indices: torch.Tensor, mamba_indices=None
+    ):
+        """Enqueue a pinned D2H copy for one KV layer without synchronizing."""
+        kv_cache_cpu = []
+        chunk_size = self.cpu_offloading_chunk_size
+        for i in range(0, len(indices), chunk_size):
+            chunk_indices = indices[i : i + chunk_size]
+            k_src = self.k_buffer[layer_id][chunk_indices]
+            v_src = self.v_buffer[layer_id][chunk_indices]
+            k_cpu = torch.empty_like(k_src, device="cpu", pin_memory=True)
+            v_cpu = torch.empty_like(v_src, device="cpu", pin_memory=True)
+            k_cpu.copy_(k_src, non_blocking=True)
+            v_cpu.copy_(v_src, non_blocking=True)
+            kv_cache_cpu.append([k_cpu, v_cpu])
+        return kv_cache_cpu
+
     def load_cpu_copy(self, kv_cache_cpu, indices, mamba_indices=None):
         current_platform.synchronize()
         chunk_size = self.cpu_offloading_chunk_size
@@ -1167,6 +1218,32 @@ class MHATokenToKVPool(KVCache):
                 self.k_buffer[layer_id][chunk_indices] = k_chunk
                 self.v_buffer[layer_id][chunk_indices] = v_chunk
         current_platform.synchronize()
+
+    def load_cpu_copy_for_layer(
+        self, layer_id: int, kv_cache_cpu, indices: torch.Tensor, mamba_indices=None
+    ) -> None:
+        """Enqueue an H2D restore for one KV layer without synchronizing."""
+        chunk_size = self.cpu_offloading_chunk_size
+        for i in range(0, len(indices), chunk_size):
+            chunk_indices = indices[i : i + chunk_size]
+            k_cpu, v_cpu = kv_cache_cpu[i // chunk_size]
+            if k_cpu.shape[0] != len(chunk_indices) or v_cpu.shape[0] != len(
+                chunk_indices
+            ):
+                raise AssertionError(
+                    "Layer-wise KV restore shape mismatch: "
+                    f"layer={layer_id}, chunk={i // chunk_size}, "
+                    f"k_shape={tuple(k_cpu.shape)}, v_shape={tuple(v_cpu.shape)}, "
+                    f"indices_shape={tuple(chunk_indices.shape)}, "
+                    f"indices_len={len(chunk_indices)}, total_indices={len(indices)}, "
+                    f"chunk_size={chunk_size}"
+                )
+            self.k_buffer[layer_id][chunk_indices] = k_cpu.to(
+                self.k_buffer[0].device, non_blocking=True
+            )
+            self.v_buffer[layer_id][chunk_indices] = v_cpu.to(
+                self.v_buffer[0].device, non_blocking=True
+            )
 
     def _get_key_buffer(self, layer_id: int):
         # for internal use of referencing
@@ -1772,11 +1849,57 @@ class HybridLinearKVPool(KVCache):
         )
         return kv_cpu, mamba_cpu
 
+    @property
+    def offload_layer_ids(self):
+        return set(self.full_attention_layer_id_mapping) | set(
+            self.mamba_pool.layer_id_mapping
+        )
+
+    def get_cpu_copy_for_layer(
+        self, layer_id: int, indices: torch.Tensor, mamba_indices=None
+    ):
+        """Enqueue one hybrid layer's D2H copy using its global layer id."""
+        if layer_id in self.full_attention_layer_id_mapping:
+            local_id = self.full_attention_layer_id_mapping[layer_id]
+            return self.full_kv_pool.get_cpu_copy_for_layer(local_id, indices)
+        if layer_id in self.mamba_pool.layer_id_mapping:
+            if mamba_indices is None:
+                raise ValueError(f"Missing mamba indices for {layer_id=}")
+            local_id = self.mamba_pool.layer_id_mapping[layer_id]
+            return self.mamba_pool.get_cpu_copy_for_layer(
+                local_id, mamba_indices
+            )
+        raise ValueError(f"Unknown hybrid cache {layer_id=}")
+
     def load_cpu_copy(self, cache_cpu, indices, mamba_indices=None):
         kv_cpu, mamba_cpu = cache_cpu
         self.full_kv_pool.load_cpu_copy(kv_cpu, indices)
         if mamba_cpu is not None and mamba_indices is not None:
             self.mamba_pool.load_cpu_copy(mamba_cpu, mamba_indices)
+
+    def load_cpu_copy_for_layer(
+        self,
+        layer_id: int,
+        cpu_state,
+        indices: torch.Tensor,
+        mamba_indices=None,
+    ) -> None:
+        """Enqueue one hybrid layer's H2D restore using its global layer id."""
+        if layer_id in self.full_attention_layer_id_mapping:
+            local_id = self.full_attention_layer_id_mapping[layer_id]
+            self.full_kv_pool.load_cpu_copy_for_layer(
+                local_id, cpu_state, indices
+            )
+            return
+        if layer_id in self.mamba_pool.layer_id_mapping:
+            if mamba_indices is None:
+                raise ValueError(f"Missing mamba indices for {layer_id=}")
+            local_id = self.mamba_pool.layer_id_mapping[layer_id]
+            self.mamba_pool.load_cpu_copy_for_layer(
+                local_id, cpu_state, mamba_indices
+            )
+            return
+        raise ValueError(f"Unknown hybrid cache {layer_id=}")
 
     def get_v_head_dim(self):
         return self.full_kv_pool.get_value_buffer(0).shape[-1]

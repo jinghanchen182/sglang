@@ -3412,6 +3412,14 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         reinit_attn_backend: bool = False,
         split_forward_count: int = 1,
     ) -> ModelRunnerOutput:
+        if forward_batch.offline_pp_prefetch_event is not None:
+            # Keep this outside graph replay/capture: the first decode forward
+            # must not read restored state before the prefetch stream finishes.
+            torch.get_device_module(self.device).current_stream().wait_event(
+                forward_batch.offline_pp_prefetch_event
+            )
+            forward_batch.offline_pp_prefetch_event = None
+
         # Deprecated kwarg: pre-planners mark the batch themselves now.
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
@@ -3457,6 +3465,12 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 reinit_attn_backend,
                 split_forward_count,
             )
+            if forward_batch.offline_pp_offload_finalize_hook is not None:
+                # Synchronize only this wave's completion event. By this point
+                # final norm/logits have overlapped with the last D2H copies,
+                # and scheduler result processing cannot free/reuse slots early.
+                forward_batch.offline_pp_offload_finalize_hook()
+                forward_batch.offline_pp_offload_finalize_hook = None
             if self.enable_elastic_ep:
                 output = self._maybe_rebalance_after_rank_fault(
                     output,
