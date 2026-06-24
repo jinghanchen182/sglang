@@ -26,6 +26,7 @@ machinery.
 """
 
 import enum
+import contextlib
 import logging
 import time
 from dataclasses import dataclass, field
@@ -148,6 +149,7 @@ class OfflinePPStateOffloadManager:
         self.codec = codec or StateCodec()
 
         self.stall_ticks = server_args.offline_pp_prefetch_stall_ticks
+        self.enable_nvtx = getattr(server_args, "enable_layerwise_nvtx_marker", False)
 
         # Whether this model is hybrid (KV + mamba). HybridReqToTokenPool exposes
         # get_mamba_indices; the kv_cache get_cpu_copy then accepts mamba_indices.
@@ -228,6 +230,23 @@ class OfflinePPStateOffloadManager:
             return set(layer_ids)
         start_layer = getattr(self.kv_cache, "start_layer", 0) or 0
         return set(range(start_layer, start_layer + self.layer_num))
+
+    @contextlib.contextmanager
+    def _nvtx_range(self, message: str):
+        if not getattr(self, "enable_nvtx", False):
+            yield
+            return
+        pushed = False
+        try:
+            torch.cuda.nvtx.range_push(message)
+            pushed = True
+        except Exception:
+            pass
+        try:
+            yield
+        finally:
+            if pushed:
+                torch.cuda.nvtx.range_pop()
 
     def tick(self) -> None:
         """Advance the logical scheduler clock (called once per scheduler loop)."""
@@ -359,16 +378,24 @@ class OfflinePPStateOffloadManager:
         # later layers continue computing.
         self.offload_stream.wait_stream(self.device_module.current_stream())
         with self.device_module.stream(self.offload_stream):
-            for req in wave.reqs:
-                entry = wave.entries[req.rid]
-                cpu_state = self.kv_cache.get_cpu_copy_for_layer(
-                    layer_id,
-                    entry.offload_kv_indices,
-                    entry.offload_mamba_indices,
-                )
-                entry.cpu_state[layer_id] = self.codec.encode_on_offload(
-                    cpu_state
-                )
+            committed_slots = sum(
+                wave.entries[req.rid].committed_len for req in wave.reqs
+            )
+            with self._nvtx_range(
+                "offline-pp d2h "
+                f"wave={wave.wave_id} layer={layer_id} "
+                f"reqs={len(wave.reqs)} slots={committed_slots}"
+            ):
+                for req in wave.reqs:
+                    entry = wave.entries[req.rid]
+                    cpu_state = self.kv_cache.get_cpu_copy_for_layer(
+                        layer_id,
+                        entry.offload_kv_indices,
+                        entry.offload_mamba_indices,
+                    )
+                    entry.cpu_state[layer_id] = self.codec.encode_on_offload(
+                        cpu_state
+                    )
 
             now = time.perf_counter()
             if not wave.offload_submitted_layers:
@@ -599,16 +626,26 @@ class OfflinePPStateOffloadManager:
                         (req.req_pool_idx, slice(0, committed)), restore_indices
                     )
                     mamba_indices = self._req_mamba_indices(req)
-                    for layer_id in sorted(entry.cpu_state):
-                        cpu_state = self.codec.decode_on_prefetch(
-                            entry.cpu_state[layer_id]
-                        )
-                        self.kv_cache.load_cpu_copy_for_layer(
-                            layer_id,
-                            cpu_state,
-                            restore_indices,
-                            mamba_indices,
-                        )
+                    with self._nvtx_range(
+                        "offline-pp h2d "
+                        f"wave={wave.wave_id} req={req.rid} "
+                        f"layers={len(entry.cpu_state)} slots={committed}"
+                    ):
+                        for layer_id in sorted(entry.cpu_state):
+                            with self._nvtx_range(
+                                "offline-pp h2d-layer "
+                                f"wave={wave.wave_id} req={req.rid} "
+                                f"layer={layer_id} slots={committed}"
+                            ):
+                                cpu_state = self.codec.decode_on_prefetch(
+                                    entry.cpu_state[layer_id]
+                                )
+                                self.kv_cache.load_cpu_copy_for_layer(
+                                    layer_id,
+                                    cpu_state,
+                                    restore_indices,
+                                    mamba_indices,
+                                )
                 except Exception:
                     self._release_prefetched_req(req, entry)
                     raise

@@ -3415,9 +3415,23 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         if forward_batch.offline_pp_prefetch_event is not None:
             # Keep this outside graph replay/capture: the first decode forward
             # must not read restored state before the prefetch stream finishes.
-            torch.get_device_module(self.device).current_stream().wait_event(
-                forward_batch.offline_pp_prefetch_event
-            )
+            nvtx_pushed = False
+            if self.server_args.enable_layerwise_nvtx_marker:
+                try:
+                    wave_id = getattr(forward_batch, "offline_pp_wave_id", None)
+                    torch.cuda.nvtx.range_push(
+                        f"offline-pp wait_prefetch_event wave={wave_id}"
+                    )
+                    nvtx_pushed = True
+                except Exception:
+                    pass
+            try:
+                torch.get_device_module(self.device).current_stream().wait_event(
+                    forward_batch.offline_pp_prefetch_event
+                )
+            finally:
+                if nvtx_pushed:
+                    torch.cuda.nvtx.range_pop()
             forward_batch.offline_pp_prefetch_event = None
 
         # Deprecated kwarg: pre-planners mark the batch themselves now.
